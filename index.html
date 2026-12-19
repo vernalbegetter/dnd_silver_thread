@@ -819,7 +819,7 @@ button[disabled]{opacity:.45;cursor:default}
     <div id="lock">
       <div class="lockrow"><span class="lockstate">Read-only</span></div>
     </div>
-    <p class="buildstamp" id="buildstamp">build 2026-12-19 10:16</p>
+    <p class="buildstamp" id="buildstamp">build 2026-12-19 22:40</p>
   </div>
   <nav class="who" aria-label="Character">
     <label for="c-a">Alaricks<small>Dragonborn Pugilist</small></label>
@@ -2181,32 +2181,12 @@ function TRACKERS(SHEETS){
   var STATE = {}, views = [], chips = [];
   var api = null, timer = null, dirty = false;
 
-  /* gate: one password for the whole page, kept as a hash.
-     Populated below, once the state block has been parsed. */
-  var gate = {alg:null, hash:null};
-  var locked = true;
-
-  function basicHash(s){
-    var a = 5381, b = 52711, i;
-    for(i=0;i<s.length;i++){ a = (a * 33 ^ s.charCodeAt(i)) >>> 0; b = (b * 31 ^ s.charCodeAt(i)) >>> 0; }
-    return ("00000000" + a.toString(16)).slice(-8) + ("00000000" + b.toString(16)).slice(-8);
-  }
-
-  /* SHA-256 where the browser offers it (https), a weak fallback otherwise */
-  function hashPw(pw){
-    var salted = "silver-thread:" + pw;
-    try{
-      if(window.crypto && window.crypto.subtle && window.TextEncoder){
-        return window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(salted)).then(function(buf){
-          var v = new Uint8Array(buf), out = "";
-          for(var i=0;i<v.length;i++) out += ("0" + v[i].toString(16)).slice(-2);
-          return {alg:"sha256", hash:out};
-        })["catch"](function(){ return {alg:"basic", hash:basicHash(salted)}; });
-      }
-    }catch(e){}
-    return {then:function(cb){ return {then:function(){}, "catch":function(){}, value:cb({alg:"basic", hash:basicHash(salted)})}; },
-            "catch":function(){ return this; }};
-  }
+  /* No password. The sheet opens ready to edit: one tap changes a value.
+     Anyone can open the page and change what they see, but writing that back
+     to the shared copy needs a sync token, so a stranger's edit never leaves
+     their own browser. `locked` stays as the flag the views read; nothing
+     sets it true any more except the static snapshot builder. */
+  var locked = false;
 
   /* ---------------------------------------------------------------- shared copy
      The page is a static file, so an edit here reaches nobody else on its own.
@@ -2275,9 +2255,9 @@ function TRACKERS(SHEETS){
       syncSay("shared copy: up to date" + (savedAt ? " · " + stamp(savedAt) : ""));
       return;
     }
-    if(dirty || !locked){
-      /* never pull the page out from under someone mid-edit */
-      syncSay("newer changes are waiting — lock the page to take them", true);
+    if(dirty){
+      /* never pull the page out from under an edit that has not saved yet */
+      syncSay("newer changes are waiting — saving yours first", true);
       return;
     }
     savedAt = when;
@@ -2424,28 +2404,12 @@ function TRACKERS(SHEETS){
       var tf = document.getElementById("synctok"); if(tf) tf.focus();
       return;
     }
-    if(form){
-      h2 = '<div class="lockrow">'
-        + '<input class="gatein" id="lockpw" type="password" autocomplete="new-password" placeholder="'
-        + (gate.hash ? "Password" : "Choose a password") + '" aria-label="Password">'
-        + (gate.hash ? '' : '<input class="gatein" id="lockpw2" type="password" autocomplete="new-password" placeholder="Repeat it" aria-label="Repeat password">')
-        + '<button class="addbtn" data-lock="' + (gate.hash ? "try" : "save") + '">'
-        + (gate.hash ? "Unlock" : "Save") + '</button>'
-        + '<button class="lockbtn" data-lock="cancel">Cancel</button>'
-        + '</div><p class="savechip" id="lockmsg"></p>';
-    }else if(locked){
-      h2 = '<div class="lockrow"><span class="lockstate">Read-only</span>'
-        + (syncOn() ? '<button class="lockbtn" data-lock="refresh">Refresh</button>' : '')
-        + '<button class="lockbtn" data-lock="open">' + (gate.hash ? "Unlock to edit" : "Set a password") + '</button></div>'
-        + syncLine();
-    }else{
-      h2 = '<div class="lockrow open"><span class="lockstate">Editing</span>'
-        + (syncOn() ? '<button class="lockbtn" data-lock="sync">' + (ghToken() ? "Sync token" : "Set up sync") + '</button>' : '')
-        + '<button class="addbtn" data-lock="lock">Save &amp; lock</button></div>'
-        + syncLine();
-    }
+    h2 = '<div class="lockrow open"><span class="lockstate">Editing</span>'
+      + (syncOn() ? '<button class="lockbtn" data-lock="refresh">Refresh</button>' : '')
+      + (syncOn() ? '<button class="lockbtn" data-lock="sync">' + (ghToken() ? "Sync token" : "Set up sync") + '</button>' : '')
+      + '<button class="addbtn" data-lock="savenow">Save now</button></div>'
+      + syncLine();
     lockEl.innerHTML = h2;
-    if(form){ var f = document.getElementById("lockpw"); if(f) f.focus(); }
   }
 
   function renderAllViews(){
@@ -2463,7 +2427,6 @@ function TRACKERS(SHEETS){
       e.preventDefault();
       var what = t.getAttribute("data-lock");
 
-      if(what === "open")   return renderLock(true);
       if(what === "cancel") return renderLock(false);
       if(what === "sync")   return renderLock("sync");
       if(what === "refresh"){ lastPull = 0; syncPull(); return; }
@@ -2483,47 +2446,21 @@ function TRACKERS(SHEETS){
         commit();          /* an actual write is the only honest test */
         return;
       }
-      if(what === "lock"){
+      if(what === "savenow"){
+        /* a change saves itself a moment after you stop typing; this is for
+           when you want it in the shared copy right now */
         for(var q=0;q<views.length;q++) if(views[q].flush) views[q].flush();
-        locked = true;
         renderAllViews();
         if(timer){ clearTimeout(timer); commit(); }
         else syncPull(true);
         return;
-      }
-
-      var pw = (document.getElementById("lockpw") || {}).value || "";
-      if(!pw){ lockMsg("enter a password", true); return; }
-
-      if(what === "save"){
-        var pw2 = (document.getElementById("lockpw2") || {}).value || "";
-        if(pw !== pw2){ lockMsg("the two entries do not match", true); return; }
-        if(pw.length < 4){ lockMsg("use at least 4 characters", true); return; }
-        hashPw(pw).then(function(g){
-          gate.alg = g.alg; gate.hash = g.hash;
-          locked = false;
-          renderAllViews();
-          touched(200);
-        });
-        return;
-      }
-
-      if(what === "try"){
-        hashPw(pw).then(function(g){
-          if(g.alg === gate.alg && g.hash === gate.hash){
-            locked = false;
-            renderAllViews();
-          }else{
-            lockMsg("that is not the password", true);
-          }
-        });
       }
     });
 
     lockEl.addEventListener("keydown", function(e){
       if(e.key !== "Enter" || !e.target || e.target.className.indexOf("gatein") === -1) return;
       e.preventDefault();
-      var b = lockEl.querySelector('[data-lock="save"],[data-lock="try"],[data-lock="synctok"]');
+      var b = lockEl.querySelector('[data-lock="synctok"]');
       if(b) b.click();
     });
   }
@@ -2532,10 +2469,6 @@ function TRACKERS(SHEETS){
   var stateEl = document.getElementById("sheet-state");
   if(stateEl){ try{ rawAll = JSON.parse(stateEl.textContent) || {}; }catch(e){ rawAll = {}; } }
 
-  if(rawAll.__gate && typeof rawAll.__gate === "object"){
-    gate.alg  = rawAll.__gate.alg || null;
-    gate.hash = rawAll.__gate.hash || null;
-  }
   if(typeof rawAll.__savedAt === "number") savedAt = rawAll.__savedAt;
 
   function say(msg, warn){
@@ -3162,6 +3095,7 @@ function TRACKERS(SHEETS){
         return keep;
       },
       toLive: function(keep){
+        locked = false;          /* toStatic borrows the flag; give it back */
         if(host)    host.innerHTML    = keep.session;
         if(packEl)  packEl.innerHTML  = keep.pack;
         if(purseEl) purseEl.innerHTML = keep.purse;
@@ -3179,7 +3113,6 @@ function TRACKERS(SHEETS){
   function snapshot(){
     var out = {};
     for(var j=0;j<views.length;j++) out[views[j].id] = views[j].state();
-    if(gate.hash) out.__gate = gate;
     out.__savedAt = savedAt || Date.now();
     return JSON.stringify(out);
   }
@@ -3254,12 +3187,7 @@ function TRACKERS(SHEETS){
 
   function rebuildAll(raw){
     rawAll = raw;
-    if(raw.__gate && typeof raw.__gate === "object"){
-      gate.alg = raw.__gate.alg || null;
-      gate.hash = raw.__gate.hash || null;
-    }
     if(typeof raw.__savedAt === "number") savedAt = raw.__savedAt;
-    locked = true;
     chips = [];
     var j;
     if(!views.length) for(j=0;j<SHEETS.length;j++) views.push(makeView(SHEETS[j]));
@@ -3399,7 +3327,6 @@ function TRACKERS(SHEETS){
     timer = null;
     var out = {};
     for(var j=0;j<views.length;j++) out[views[j].id] = views[j].state();
-    if(gate.hash) out.__gate = gate;
     savedAt = Date.now();
     out.__savedAt = savedAt;
     var payload = JSON.stringify(out);
